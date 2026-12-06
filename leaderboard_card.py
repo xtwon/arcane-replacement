@@ -298,34 +298,44 @@ def _render_sync(
         rank_num = row["rank"]
         username = row["username"]
         overall_lvl = row["level"]
-        overall_xp = row["xp"]
-        text_xp = row["text_xp"]
+        overall_xp = max(0, int(row.get("xp", 0) or 0))
+        text_xp = max(0, int(row.get("text_xp", 0) or 0))
         txt_lvl = level_from_xp(text_xp)
-        vc_mins = row["voice_minutes"]
+        vc_mins = int(row.get("voice_minutes", 0) or 0)
         vc_str = _fmt_vc_hours(vc_mins)
+
+        if overall_xp > 0:
+            txt_pct = round((text_xp / overall_xp) * 100)
+            txt_pct = max(0, min(100, txt_pct))
+            vc_pct = max(0, 100 - txt_pct) if vc_mins > 0 else 0
+        else:
+            txt_pct = 0
+            vc_pct = 0
+
+        base_split = f"Txt Level: {txt_lvl} ({txt_pct}%)  |  VC Hours: {vc_str} ({vc_pct}%)"
 
         if category == "text":
             headline_stat = f"TXT LVL: {txt_lvl}"
             right_stat = f"{_fmt_compact(text_xp)} XP"
-            sub_line = f"Txt Level: {txt_lvl}  |  VC Hours: {vc_str}  |  Msgs: {_fmt_compact(row['messages'])}"
+            sub_line = f"{base_split}  |  Msgs: {_fmt_compact(row['messages'])}"
             progress = _level_progress(text_xp, txt_lvl)
         elif category == "voice":
             progress, next_m = _vc_milestone_progress(vc_mins)
             headline_stat = f"VC: {vc_str}"
             right_stat = next_m
-            sub_line = f"Txt Level: {txt_lvl}  |  VC Hours: {vc_str}  |  Overall Lv: {overall_lvl}"
+            sub_line = f"{base_split}  |  Overall Lv: {overall_lvl}"
         elif category == "weekly":
             wk_xp = row.get("weekly_xp", 0)
             wk_txt = row.get("weekly_text_xp", 0)
             wk_vc = _fmt_vc_hours(row.get("weekly_voice_minutes", 0))
             headline_stat = f"+{_fmt_compact(wk_xp)} XP"
             right_stat = "This Week"
-            sub_line = f"Txt Level: {txt_lvl}  |  VC Hours: {vc_str}  |  Week: +{_fmt_compact(wk_txt)} txt, {wk_vc} VC"
+            sub_line = f"{base_split}  |  Week: +{_fmt_compact(wk_txt)} txt, {wk_vc} VC"
             progress = max(0.05, min(1.0, wk_xp / max(1, top_weekly_xp)))
         else:
             headline_stat = f"LVL: {overall_lvl}"
             right_stat = f"{_fmt_compact(overall_xp)} XP"
-            sub_line = f"Txt Level: {txt_lvl}  |  VC Hours: {vc_str}"
+            sub_line = base_split
             progress = _level_progress(overall_xp, overall_lvl)
 
         tx = card_h + 16
