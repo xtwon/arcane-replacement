@@ -353,6 +353,8 @@ class LevelBot(commands.Bot):
         self.react_cooldowns: dict[tuple[int, int], float] = {}
         self.last_speaker: dict[int, tuple[int, float]] = {}
         self.vc_captures: dict[int, dict[str, Any]] = {}
+        self.recent_msgs: dict[tuple[int, int], list[str]] = {}
+        self.last_msg_ts: dict[tuple[int, int], datetime] = {}
 
     async def setup_hook(self) -> None:
         await self.db.connect()
@@ -627,7 +629,7 @@ class LevelBot(commands.Bot):
     async def before_weekly_loop(self) -> None:
         await self.wait_until_ready()
 
-    # ---------- Intricate Message + Image XP Listener ----------
+# ---------- Intricate Message + Image XP Listener ----------
 
     async def on_message(self, message: discord.Message) -> None:
         if message.author.bot:
@@ -678,7 +680,36 @@ class LevelBot(commands.Bot):
             img_xp = settings["image_xp"]
             self.img_cooldowns[key] = now
 
+        msg_dt = message.created_at
+        prev_ts = self.last_msg_ts.get(key)
+        gap_sec = (msg_dt - prev_ts).total_seconds() if prev_ts else None
+        recent = self.recent_msgs.setdefault(key, [])
+
+        exploit_score, exploit_reasons = analyze_message_for_exploit(
+            content=message.content,
+            words=words,
+            has_img=has_img,
+            recent_contents=recent,
+            gap_from_prev_sec=gap_sec,
+            msg_cooldown=settings["msg_cooldown"],
+        )
+
+        self.last_msg_ts[key] = msg_dt
+        norm_msg = " ".join(message.content.lower().split())
+        if norm_msg:
+            recent.append(norm_msg)
+            if len(recent) > 15:
+                recent.pop(0)
+
         total_gain = base_xp + word_xp + convo_xp + img_xp
+
+        if exploit_score >= 3 and total_gain > 0:
+            ch_name = getattr(message.channel, "name", str(message.channel.id))
+            print(
+                f"[ANTI-EXPLOIT] Blocked +{total_gain} XP for {message.author.name} "
+                f"in #{ch_name} (score={exploit_score}: {', '.join(exploit_reasons)})"
+            )
+            total_gain = 0
 
         old_lvl, new_lvl, _ = await self.db.add_xp(
             message.guild.id,
