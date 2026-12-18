@@ -1,5 +1,5 @@
 import asyncio
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 import io
 import json
 import os
@@ -1309,7 +1309,199 @@ async def vc_capture_cancel(interaction: discord.Interaction) -> None:
 
 bot.tree.add_command(vc_capture_group)
 
+# ==================== XP EXPLOIT AUDIT (READ-ONLY) ====================
 
+VOWELS = set("aeiou")
+MASH_RUN_RE = re.compile(r"[bcdfghjklmnpqrstvwxyz]{5,}", re.IGNORECASE)
+REPEAT_CHAR_RE = re.compile(r"(.)\1{4,}")
+
+
+def analyze_message_for_exploit(
+    content: str,
+    words: list[str],
+    has_img: bool,
+    recent_contents: list[str],
+    gap_from_prev_sec: Optional[float],
+    msg_cooldown: int,
+) -> tuple[int, list[str]]:
+    """Returns (suspicion_score, list_of_reasons) for a single message."""
+    score = 0
+    reasons: list[str] = []
+    norm = " ".join(content.lower().split())
+
+    # 1. Keyboard smash / gibberish detection
+    gibberish_words = 0
+    for w in words:
+        if len(w) >= 7:
+            vowel_ratio = sum(1 for ch in w if ch in VOWELS) / len(w)
+            if vowel_ratio < 0.15 or MASH_RUN_RE.search(w):
+                gibberish_words += 1
+        elif REPEAT_CHAR_RE.search(w):
+            gibberish_words += 1
+
+    if gibberish_words >= 2 or (len(words) >= 3 and gibberish_words / len(words) >= 0.4):
+        score += 3
+        reasons.append(f"Gibberish/smash ({gibberish_words} suspicious words)")
+
+    # 2. Exact duplicate message spam
+    if norm and len(norm) >= 6:
+        dup_count = sum(1 for prev in recent_contents if prev == norm)
+        if dup_count >= 1:
+            score += 3 if dup_count >= 2 else 2
+            reasons.append(f"Duplicate msg ({dup_count + 1}x)")
+
+    # 3. Word-stuffing (trying to max out +4 XP/unique word cap)
+    if len(words) >= 18:
+        has_punct = any(p in content for p in (".", ",", "!", "?", ";", ":"))
+        if not has_punct:
+            score += 2
+            reasons.append(f"Word-stuffing ({len(words)} unique words, no punctuation)")
+        elif len(words) >= 25 and (len(content) / len(words)) < 4.5:
+            score += 2
+            reasons.append(f"Short-word stuffing ({len(words)} unique words)")
+
+    # 4. Cooldown-pacing (sending right as msg_cooldown expires)
+    if gap_from_prev_sec is not None and msg_cooldown > 0:
+        if msg_cooldown <= gap_from_prev_sec <= msg_cooldown + 8:
+            score += 1
+            reasons.append(f"Cooldown-paced ({gap_from_prev_sec:.0f}s after last msg)")
+
+    # 5. Low-effort image/link drop with no text
+    if has_img and len(words) == 0 and gap_from_prev_sec is not None and gap_from_prev_sec <= 90:
+        score += 1
+        reasons.append("Rapid bare image drop")
+
+    return score, reasons
+
+
+@bot.tree.command(
+    name="xp_audit",
+    description="Read-only scan of the last 48h (non-bot messages) for potential XP exploits",
+)
+@app_commands.default_permissions(manage_guild=True)
+@app_commands.describe(
+    hours="How many hours back to scan (default 48)",
+    min_score="Sensitivity threshold: 2 = strict, 3 = balanced, 4 = high confidence",
+)
+async def xp_audit_cmd(
+    interaction: discord.Interaction,
+    hours: app_commands.Range[int, 1, 168] = 48,
+    min_score: app_commands.Range[int, 2, 6] = 3,
+) -> None:
+    await interaction.response.defer(ephemeral=True)
+    guild = interaction.guild
+    settings = await bot.db.get_settings(guild.id)
+    msg_cooldown = settings.get("msg_cooldown", 20)
+    cutoff = datetime.now(timezone.utc) - timedelta(hours=hours)
+
+    channels_to_scan: list[discord.TextChannel] = []
+    for ch in guild.text_channels:
+        if await bot.is_xp_channel(guild.id, ch):
+            perms = ch.permissions_for(guild.me)
+            if perms.view_channel and perms.read_message_history:
+                channels_to_scan.append(ch)
+
+    if not channels_to_scan:
+        await interaction.followup.send(
+            "No readable XP channels found. Make sure I have **Read Message History** permission.",
+            ephemeral=True,
+        )
+        return
+
+    user_recent_msgs: dict[int, list[str]] = {}
+    user_last_ts: dict[int, datetime] = {}
+    user_flagged_count: dict[int, int] = {}
+    flagged_entries: list[dict[str, Any]] = []
+    total_scanned = 0
+
+    for ch in channels_to_scan:
+        try:
+            async for msg in ch.history(after=cutoff, oldest_first=True, limit=None):
+                if msg.author.bot:
+                    continue
+                total_scanned += 1
+                uid = msg.author.id
+                words = extract_unique_words(msg.content)
+                has_img = has_image_media(msg)
+
+                prev_ts = user_last_ts.get(uid)
+                gap = (msg.created_at - prev_ts).total_seconds() if prev_ts else None
+                recent = user_recent_msgs.setdefault(uid, [])
+
+                score, reasons = analyze_message_for_exploit(
+                    content=msg.content,
+                    words=words,
+                    has_img=has_img,
+                    recent_contents=recent,
+                    gap_from_prev_sec=gap,
+                    msg_cooldown=msg_cooldown,
+                )
+
+                user_last_ts[uid] = msg.created_at
+                norm = " ".join(msg.content.lower().split())
+                if norm:
+                    recent.append(norm)
+                    if len(recent) > 15:
+                        recent.pop(0)
+
+                if score >= min_score:
+                    user_flagged_count[uid] = user_flagged_count.get(uid, 0) + 1
+                    preview = msg.content.replace("\n", " ").strip()
+                    if len(preview) > 120:
+                        preview = preview[:117] + "..."
+                    flagged_entries.append(
+                        {
+                            "user": msg.author.name,
+                            "user_id": uid,
+                            "channel": ch.name,
+                            "timestamp": msg.created_at.strftime("%Y-%m-%d %H:%M UTC"),
+                            "score": score,
+                            "reasons": ", ".join(reasons),
+                            "content": preview or "[image/attachment]",
+                            "jump_url": msg.jump_url,
+                        }
+                    )
+        except discord.Forbidden:
+            continue
+
+    flagged_entries.sort(key=lambda x: x["score"], reverse=True)
+
+    # Build summary message
+    top_users = sorted(user_flagged_count.items(), key=lambda x: x[1], reverse=True)[:10]
+    if not flagged_entries:
+        await interaction.followup.send(
+            f"✅ Scanned **{total_scanned:,}** non-bot messages across **{len(channels_to_scan)}** "
+            f"XP channel(s) from the last **{hours}h**.\n"
+            f"No messages scored ≥ `{min_score}`.",
+            ephemeral=True,
+        )
+        return
+
+    user_lines = [f"• <@{uid}> (`{uid}`): **{cnt}** flagged" for uid, cnt in top_users]
+    sample_lines = [
+        f"• **[Score {e['score']}]** `{e['user']}` in `#{e['channel']}` — {e['reasons']}\n"
+        f"  > `{e['content']}` ([jump]({e['jump_url']}))"
+        for e in flagged_entries[:6]
+    ]
+
+    report_text = json.dumps(flagged_entries, indent=2)
+    buf = io.BytesIO(report_text.encode("utf-8"))
+
+    summary = (
+        f"🔍 **XP Exploit Audit ({hours}h)**\n"
+        f"• Messages scanned: **{total_scanned:,}** (across {len(channels_to_scan)} XP channels)\n"
+        f"• Messages flagged (score ≥ `{min_score}`): **{len(flagged_entries)}**\n\n"
+        f"**Most Flagged Members:**\n" + "\n".join(user_lines) + "\n\n"
+        f"**Top Examples:**\n" + "\n".join(sample_lines) + "\n\n"
+        f"Full report with jump links attached below."
+    )
+
+    await interaction.followup.send(
+        content=summary[:1990],
+        file=discord.File(buf, filename=f"xp_audit_{hours}h.json"),
+        ephemeral=True,
+    )
+    
 if __name__ == "__main__":
     if not TOKEN:
         raise RuntimeError("Missing DISCORD_TOKEN in .env")
