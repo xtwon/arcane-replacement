@@ -149,6 +149,27 @@ class Database:
                 voice_xp_per_min INTEGER NOT NULL DEFAULT 3,
                 voice_min_users INTEGER NOT NULL DEFAULT 2
             );
+
+            CREATE TABLE IF NOT EXISTS wrapped_2026 (
+                guild_id          INTEGER NOT NULL,
+                user_id           INTEGER NOT NULL,
+                msg_count_2026    INTEGER NOT NULL DEFAULT 0,
+                top_channel_id    INTEGER,
+                top_channel_pct   INTEGER NOT NULL DEFAULT 0,
+                top_word          TEXT,
+                top_word_count    INTEGER NOT NULL DEFAULT 0,
+                top_emoji         TEXT,
+                top_emoji_count   INTEGER NOT NULL DEFAULT 0,
+                top_reply_id      INTEGER,
+                top_reply_count   INTEGER NOT NULL DEFAULT 0,
+                peak_hour         INTEGER,
+                busiest_day       TEXT,
+                busiest_day_count INTEGER NOT NULL DEFAULT 0,
+                longest_streak    INTEGER NOT NULL DEFAULT 0,
+                images_sent       INTEGER NOT NULL DEFAULT 0,
+                smashes_caught    INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (guild_id, user_id)
+            );
             """
         )
         await self.conn.commit()
@@ -611,3 +632,49 @@ class Database:
             (guild_id,),
         ) as cur:
             return [dict(r) for r in await cur.fetchall()]
+
+    # ---------- 2026 Wrapped Cache ----------
+
+    async def save_wrapped_2026(self, guild_id: int, rows: list[dict[str, Any]]) -> None:
+        await self.conn.execute("DELETE FROM wrapped_2026 WHERE guild_id = ?", (guild_id,))
+        await self.conn.executemany(
+            """
+            INSERT INTO wrapped_2026 (
+                guild_id, user_id, msg_count_2026, top_channel_id, top_channel_pct,
+                top_word, top_word_count, top_emoji, top_emoji_count,
+                top_reply_id, top_reply_count, peak_hour, busiest_day,
+                busiest_day_count, longest_streak, images_sent, smashes_caught
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            [
+                (
+                    guild_id,
+                    r["user_id"],
+                    r["msg_count_2026"],
+                    r["top_channel_id"],
+                    r["top_channel_pct"],
+                    r["top_word"],
+                    r["top_word_count"],
+                    r["top_emoji"],
+                    r["top_emoji_count"],
+                    r["top_reply_id"],
+                    r["top_reply_count"],
+                    r["peak_hour"],
+                    r["busiest_day"],
+                    r["busiest_day_count"],
+                    r["longest_streak"],
+                    r["images_sent"],
+                    r["smashes_caught"],
+                )
+                for r in rows
+            ],
+        )
+        await self.conn.commit()
+
+    async def get_wrapped_2026(self, guild_id: int, user_id: int) -> Optional[dict[str, Any]]:
+        async with self.conn.execute(
+            "SELECT * FROM wrapped_2026 WHERE guild_id = ? AND user_id = ?",
+            (guild_id, user_id),
+        ) as cur:
+            row = await cur.fetchone()
+        return dict(row) if row else None
