@@ -13,6 +13,13 @@ from discord.ext import commands, tasks
 from dotenv import load_dotenv
 from leaderboard_card import build_leaderboard_image, build_levelup_image, build_rank_card
 
+from leaderboard_card import (
+    build_leaderboard_image,
+    build_levelup_image,
+    build_rank_card,
+    build_wrapped_card,
+)
+
 from database import (
     EASTERN_TZ,
     Database,
@@ -1532,7 +1539,266 @@ async def xp_audit_cmd(
         file=discord.File(buf, filename=f"xp_audit_{hours}h.json"),
         ephemeral=True,
     )
-    
+
+# ==================== 2026 WRAPPED RECAP ====================
+
+from collections import Counter
+
+STOP_WORDS = {
+    "the", "and", "that", "have", "for", "not", "with", "you", "this", "but",
+    "his", "from", "they", "say", "her", "she", "will", "one", "all", "would",
+    "there", "their", "what", "out", "about", "who", "get", "which", "when",
+    "make", "can", "like", "just", "him", "know", "take", "into", "your",
+    "good", "some", "could", "them", "see", "other", "than", "then", "now",
+    "its", "also", "been", "was", "are", "were", "has", "had", "did", "don",
+    "got", "its", "im", "it", "is", "to", "in", "of", "on", "at", "be", "my",
+    "me", "so", "up", "no", "if", "or", "an", "as", "by", "we", "he", "do",
+    "lol", "yeah", "yes", "nah", "bro", "ok", "okay", "tho", "tbh", "fr",
+}
+CUSTOM_EMOJI_RE = re.compile(r"<a?:(\w+):\d+>")
+
+
+def _fmt_hour(h: int) -> str:
+    if h == 0:
+        return "12 AM"
+    if h < 12:
+        return f"{h} AM"
+    if h == 12:
+        return "12 PM"
+    return f"{h - 12} PM"
+
+
+def _chronotype(h: Optional[int]) -> str:
+    if h is None:
+        return ""
+    if 0 <= h < 5:
+        return "Night Owl / Goblin"
+    if 5 <= h < 12:
+        return "Morning Chatter"
+    if 12 <= h < 18:
+        return "Afternoon Regular"
+    return "Evening Crew"
+
+
+def _longest_streak(day_set: set[str]) -> int:
+    if not day_set:
+        return 0
+    days = sorted(datetime.strptime(d, "%Y-%m-%d").date() for d in day_set)
+    best = cur = 1
+    for i in range(1, len(days)):
+        if (days[i] - days[i - 1]).days == 1:
+            cur += 1
+            best = max(best, cur)
+        else:
+            cur = 1
+    return best
+
+
+@bot.tree.command(
+    name="wrapped_build",
+    description="One-time scan of all 2026 non-bot messages to cache /wrapped stats",
+)
+@app_commands.default_permissions(administrator=True)
+async def wrapped_build_cmd(interaction: discord.Interaction) -> None:
+    await interaction.response.defer(ephemeral=True)
+    guild = interaction.guild
+    start_2026 = datetime(2026, 1, 1, tzinfo=timezone.utc)
+
+    channels = [
+        ch
+        for ch in guild.text_channels
+        if await bot.is_xp_channel(guild.id, ch)
+        and ch.permissions_for(guild.me).view_channel
+        and ch.permissions_for(guild.me).read_message_history
+    ]
+    if not channels:
+        await interaction.followup.send("No readable XP channels found.", ephemeral=True)
+        return
+
+    user_data: dict[int, dict[str, Any]] = {}
+    total_msgs = 0
+
+    for ch in channels:
+        try:
+            async for msg in ch.history(after=start_2026, oldest_first=True, limit=None):
+                if msg.author.bot:
+                    continue
+                total_msgs += 1
+                uid = msg.author.id
+                d = user_data.setdefault(
+                    uid,
+                    {
+                        "count": 0,
+                        "channels": Counter(),
+                        "words": Counter(),
+                        "emojis": Counter(),
+                        "replies": Counter(),
+                        "hours": Counter(),
+                        "days": Counter(),
+                        "images": 0,
+                        "smashes": 0,
+                    },
+                )
+                d["count"] += 1
+                d["channels"][ch.id] += 1
+
+                dt_et = msg.created_at.astimezone(EASTERN_TZ)
+                d["hours"][dt_et.hour] += 1
+                d["days"][dt_et.strftime("%Y-%m-%d")] += 1
+
+                if has_image_media(msg):
+                    d["images"] += 1
+
+                # Custom emojis
+                for em in CUSTOM_EMOJI_RE.findall(msg.content):
+                    d["emojis"][f":{em}:"] += 1
+
+                # Words (excluding filler words)
+                words = extract_unique_words(msg.content)
+                for w in words:
+                    if len(w) >= 3 and w not in STOP_WORDS:
+                        d["words"][w] += 1
+
+                # Reply partner
+                if msg.reference and isinstance(msg.reference.resolved, discord.Message):
+                    ref_author = msg.reference.resolved.author
+                    if not ref_author.bot and ref_author.id != uid:
+                        d["replies"][ref_author.id] += 1
+
+                # Quick keyboard-smash check
+                score, reasons = analyze_message_for_exploit(
+                    content=msg.content,
+                    words=words,
+                    has_img=False,
+                    recent_contents=[],
+                    gap_from_prev_sec=None,
+                    msg_cooldown=20,
+                )
+                if score >= 3 and any("Gibberish" in r for r in reasons):
+                    d["smashes"] += 1
+        except discord.Forbidden:
+            continue
+
+    rows = []
+    for uid, d in user_data.items():
+        top_ch_id, top_ch_cnt = d["channels"].most_common(1)[0]
+        top_word, top_word_cnt = d["words"].most_common(1)[0] if d["words"] else (None, 0)
+        top_em, top_em_cnt = d["emojis"].most_common(1)[0] if d["emojis"] else (None, 0)
+        top_rep_id, top_rep_cnt = d["replies"].most_common(1)[0] if d["replies"] else (None, 0)
+        peak_hr = d["hours"].most_common(1)[0][0] if d["hours"] else None
+        busy_day, busy_cnt = d["days"].most_common(1)[0] if d["days"] else (None, 0)
+
+        rows.append(
+            {
+                "user_id": uid,
+                "msg_count_2026": d["count"],
+                "top_channel_id": top_ch_id,
+                "top_channel_pct": round((top_ch_cnt / max(1, d["count"])) * 100),
+                "top_word": top_word,
+                "top_word_count": top_word_cnt,
+                "top_emoji": top_em,
+                "top_emoji_count": top_em_cnt,
+                "top_reply_id": top_rep_id,
+                "top_reply_count": top_rep_cnt,
+                "peak_hour": peak_hr,
+                "busiest_day": busy_day,
+                "busiest_day_count": busy_cnt,
+                "longest_streak": _longest_streak(set(d["days"].keys())),
+                "images_sent": d["images"],
+                "smashes_caught": d["smashes"],
+            }
+        )
+
+    await bot.db.save_wrapped_2026(guild.id, rows)
+    await interaction.followup.send(
+        f"✅ Built **2026 Wrapped** from **{total_msgs:,}** messages across "
+        f"**{len(channels)}** channels for **{len(rows)}** members. Everyone can now run `/wrapped`!",
+        ephemeral=True,
+    )
+
+
+@bot.tree.command(name="wrapped", description="View your Twon Server 2026 Wrapped card")
+@app_commands.describe(member="Leave blank to view your own 2026 Wrapped")
+async def wrapped_cmd(
+    interaction: discord.Interaction, member: Optional[discord.Member] = None
+) -> None:
+    target = member or interaction.user
+    data = await bot.db.get_user(interaction.guild_id, target.id)
+    if not data:
+        await interaction.response.send_message(
+            f"{target.display_name} doesn't have any XP recorded yet.", ephemeral=True
+        )
+        return
+
+    await interaction.response.defer()
+    all_users = await bot.db.get_all_users(interaction.guild_id)
+    rank_pos = await bot.db.get_rank(interaction.guild_id, target.id)
+    wrapped = await bot.db.get_wrapped_2026(interaction.guild_id, target.id) or {}
+
+    total_xp = max(0, int(data.get("xp", 0) or 0))
+    text_xp = max(0, int(data.get("text_xp", 0) or 0))
+    vc_mins = int(data.get("voice_minutes", 0) or 0)
+    msgs_all = max(1, int(data.get("messages", 0) or 0))
+
+    if total_xp > 0:
+        txt_pct = max(0, min(100, round((text_xp / total_xp) * 100)))
+        vc_pct = max(0, 100 - txt_pct) if vc_mins > 0 else 0
+    else:
+        txt_pct, vc_pct = 0, 0
+
+    if vc_pct >= 80:
+        archetype = "Voice Lurker"
+    elif txt_pct >= 80:
+        archetype = "Keyboard Warrior"
+    else:
+        archetype = "All-Rounder"
+
+    top_ch = interaction.guild.get_channel(wrapped.get("top_channel_id") or 0)
+    top_rep = interaction.guild.get_member(wrapped.get("top_reply_id") or 0)
+    peak_hr = wrapped.get("peak_hour")
+
+    cur_rank = get_current_rank(data["level"])
+    rank_name = cur_rank[0] if cur_rank else None
+    rank_color = cur_rank[1] if cur_rank else (47, 196, 178)
+
+    stats = {
+        "xp_per_msg": text_xp / msgs_all,
+        "msg_count_2026": wrapped.get("msg_count_2026", data.get("messages", 0)),
+        "images_sent": wrapped.get("images_sent", 0),
+        "top_channel": f"#{top_ch.name}" if top_ch else "N/A",
+        "top_channel_pct": wrapped.get("top_channel_pct", 0),
+        "peak_hour_label": _fmt_hour(peak_hr) if peak_hr is not None else "N/A",
+        "chronotype": _chronotype(peak_hr),
+        "busiest_day": wrapped.get("busiest_day") or "N/A",
+        "busiest_day_count": wrapped.get("busiest_day_count", 0),
+        "longest_streak": wrapped.get("longest_streak", 0),
+        "top_reply_name": f"@{top_rep.name}" if top_rep else "None yet",
+        "top_reply_count": wrapped.get("top_reply_count", 0),
+        "top_word": wrapped.get("top_word") or "N/A",
+        "top_word_count": wrapped.get("top_word_count", 0),
+        "top_emoji": wrapped.get("top_emoji") or "N/A",
+        "top_emoji_count": wrapped.get("top_emoji_count", 0),
+        "smashes_caught": wrapped.get("smashes_caught", 0),
+    }
+
+    png_bytes = await build_wrapped_card(
+        avatar_url=target.display_avatar.replace(format="png", size=256).url,
+        username=target.name,
+        rank_pos=rank_pos,
+        total_members=len(all_users),
+        level=data["level"],
+        total_xp=total_xp,
+        txt_pct=txt_pct,
+        vc_pct=vc_pct,
+        voice_minutes=vc_mins,
+        archetype=archetype,
+        rank_name=rank_name,
+        rank_color=rank_color,
+        stats=stats,
+    )
+    await interaction.followup.send(
+        file=discord.File(io.BytesIO(png_bytes), filename="wrapped_2026.png")
+    )
 if __name__ == "__main__":
     if not TOKEN:
         raise RuntimeError("Missing DISCORD_TOKEN in .env")
