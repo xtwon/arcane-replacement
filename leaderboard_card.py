@@ -636,3 +636,141 @@ async def build_rank_card(
         rank_name,
         rank_color,
     )
+    
+def _build_wrapped_sync(
+    avatar_bytes: Optional[bytes],
+    username: str,
+    rank_pos: int,
+    total_members: int,
+    level: int,
+    total_xp: int,
+    txt_pct: int,
+    vc_pct: int,
+    voice_minutes: int,
+    archetype: str,
+    rank_name: Optional[str],
+    rank_color: tuple[int, int, int],
+    stats: dict,
+) -> bytes:
+    W, H = 720, 1020
+    img = Image.new("RGBA", (W, H), (19, 21, 26, 255))
+    draw = ImageDraw.Draw(img)
+
+    # Outer accent border + header glow
+    draw.rounded_rectangle((12, 12, W - 12, H - 12), radius=24, outline=(*rank_color, 90), width=3)
+    draw.rounded_rectangle((32, 32, W - 32, 230), radius=20, fill=(28, 31, 38, 255))
+
+    f_title = _load_font(22, bold=True)
+    f_name = _load_font(34, bold=True)
+    f_sub = _load_font(18, bold=False)
+    f_stat_lbl = _load_font(14, bold=False)
+    f_stat_val = _load_font(22, bold=True)
+    f_small = _load_font(15, bold=False)
+
+    draw.text((56, 50), "TWON SERVER  •  2026 WRAPPED", fill=rank_color, font=f_title)
+
+    # Circular avatar
+    av_size = 112
+    av_x, av_y = 56, 92
+    if avatar_bytes:
+        try:
+            av = Image.open(io.BytesIO(avatar_bytes)).convert("RGBA").resize((av_size, av_size))
+        except Exception:
+            av = Image.new("RGBA", (av_size, av_size), (60, 65, 75, 255))
+    else:
+        av = Image.new("RGBA", (av_size, av_size), (60, 65, 75, 255))
+    mask = Image.new("L", (av_size, av_size), 0)
+    ImageDraw.Draw(mask).ellipse((0, 0, av_size, av_size), fill=255)
+    img.paste(av, (av_x, av_y), mask)
+    draw.ellipse((av_x - 3, av_y - 3, av_x + av_size + 3, av_y + av_size + 3), outline=rank_color, width=3)
+
+    pct_top = (rank_pos / max(1, total_members)) * 100
+    draw.text((192, 98), f"@{username}", fill=(255, 255, 255), font=f_name)
+    tier_txt = f"Level {level}  •  {rank_name}" if rank_name else f"Level {level}"
+    draw.text((192, 144), f"#{rank_pos} of {total_members} (Top {pct_top:.1f}%)  •  {tier_txt}", fill=(195, 200, 210), font=f_sub)
+    draw.text((192, 174), f"Archetype: {archetype}", fill=rank_color, font=f_sub)
+
+    # Text vs VC split bar
+    draw.text((40, 252), f"TEXT {txt_pct}%", fill=(160, 205, 255), font=f_small)
+    draw.text((W - 120, 252), f"VC {vc_pct}%", fill=(47, 196, 178), font=f_small)
+    bar_x, bar_y, bar_w, bar_h = 40, 276, W - 80, 18
+    draw.rounded_rectangle((bar_x, bar_y, bar_x + bar_w, bar_y + bar_h), radius=9, fill=(47, 196, 178, 255))
+    txt_w = int(bar_w * (max(0, min(100, txt_pct)) / 100))
+    if txt_w > 0:
+        draw.rounded_rectangle((bar_x, bar_y, bar_x + max(18, txt_w), bar_y + bar_h), radius=9, fill=(108, 166, 255, 255))
+
+    # 2-column stat card grid
+    vc_hours = voice_minutes / 60.0
+    vc_days = vc_hours / 24.0
+    cards = [
+        ("TOTAL XP", f"{_fmt_compact(total_xp)} XP", f"{stats.get('xp_per_msg', 0):.1f} avg XP/msg"),
+        ("VC TIME", f"{vc_hours:,.0f}h", f"~{vc_days:,.1f} full days"),
+        ("2026 MESSAGES", f"{stats.get('msg_count_2026', 0):,}", f"{stats.get('images_sent', 0):,} images/GIFs"),
+        ("TOP CHANNEL", stats.get("top_channel", "N/A"), f"{stats.get('top_channel_pct', 0)}% of msgs"),
+        ("PEAK HOUR", stats.get("peak_hour_label", "N/A"), stats.get("chronotype", "")),
+        ("BUSIEST DAY", stats.get("busiest_day", "N/A"), f"{stats.get('busiest_day_count', 0):,} msgs"),
+        ("LONGEST STREAK", f"{stats.get('longest_streak', 0)} days", "consecutive active"),
+        ("SERVER BESTIE", stats.get("top_reply_name", "None yet"), f"{stats.get('top_reply_count', 0)} replies"),
+        ("SIGNATURE WORD", stats.get("top_word", "N/A"), f"used {stats.get('top_word_count', 0):,}x"),
+        ("TOP EMOJI", stats.get("top_emoji", "N/A"), f"used {stats.get('top_emoji_count', 0):,}x"),
+    ]
+
+    col_w = 308
+    row_h = 112
+    gap_x, gap_y = 24, 18
+    start_x, start_y = 40, 322
+
+    for i, (label, val, sub) in enumerate(cards):
+        col = i % 2
+        row = i // 2
+        x = start_x + col * (col_w + gap_x)
+        y = start_y + row * (row_h + gap_y)
+        draw.rounded_rectangle((x, y, x + col_w, y + row_h), radius=14, fill=(28, 31, 38, 255))
+        draw.text((x + 18, y + 14), label, fill=(145, 152, 165), font=f_stat_lbl)
+        draw.text((x + 18, y + 38), str(val)[:20], fill=(255, 255, 255), font=f_stat_val)
+        if sub:
+            draw.text((x + 18, y + 74), str(sub)[:30], fill=rank_color, font=f_small)
+
+    # Footer
+    smashes = stats.get("smashes_caught", 0)
+    footer = f"Keyboard Smashes Caught: {smashes}  •  twon server"
+    draw.text((40, H - 52), footer, fill=(130, 136, 148), font=f_small)
+
+    out = io.BytesIO()
+    img.save(out, format="PNG")
+    return out.getvalue()
+
+
+async def build_wrapped_card(
+    avatar_url: str,
+    username: str,
+    rank_pos: int,
+    total_members: int,
+    level: int,
+    total_xp: int,
+    txt_pct: int,
+    vc_pct: int,
+    voice_minutes: int,
+    archetype: str,
+    rank_name: Optional[str],
+    rank_color: tuple[int, int, int],
+    stats: dict,
+) -> bytes:
+    blobs = await fetch_avatars([avatar_url])
+    av_bytes = blobs[0] if blobs else None
+    return await asyncio.to_thread(
+        _build_wrapped_sync,
+        av_bytes,
+        username,
+        rank_pos,
+        total_members,
+        level,
+        total_xp,
+        txt_pct,
+        vc_pct,
+        voice_minutes,
+        archetype,
+        rank_name,
+        rank_color,
+        stats,
+    )
