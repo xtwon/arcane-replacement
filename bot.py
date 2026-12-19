@@ -1593,36 +1593,61 @@ def _longest_streak(day_set: set[str]) -> int:
             cur = 1
     return best
 
-
 @bot.tree.command(
     name="wrapped_build",
-    description="One-time scan of all 2026 non-bot messages to cache /wrapped stats",
+    description="Scan 2026 non-bot messages to cache /wrapped stats (supports channel/days filters)",
 )
 @app_commands.default_permissions(administrator=True)
-async def wrapped_build_cmd(interaction: discord.Interaction) -> None:
+@app_commands.describe(
+    channel="Optional single XP channel to scan (leave blank for all XP channels)",
+    days="Optional lookback window in days (e.g. 30 for a quick test; blank scans from Jan 1, 2026)",
+)
+async def wrapped_build_cmd(
+    interaction: discord.Interaction,
+    channel: Optional[discord.TextChannel] = None,
+    days: Optional[app_commands.Range[int, 1, 366]] = None,
+) -> None:
     await interaction.response.defer(ephemeral=True)
     guild = interaction.guild
-    start_2026 = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    now_utc = datetime.now(timezone.utc)
+    cutoff = now_utc - timedelta(days=days) if days else datetime(2026, 1, 1, tzinfo=timezone.utc)
 
-    channels = [
-        ch
-        for ch in guild.text_channels
-        if await bot.is_xp_channel(guild.id, ch)
-        and ch.permissions_for(guild.me).view_channel
-        and ch.permissions_for(guild.me).read_message_history
-    ]
+    if channel is not None:
+        perms = channel.permissions_for(guild.me)
+        if not (perms.view_channel and perms.read_message_history):
+            await interaction.followup.send(
+                f"Missing View Channel / Read Message History in {channel.mention}.",
+                ephemeral=True,
+            )
+            return
+        channels = [channel]
+    else:
+        channels = [
+            ch
+            for ch in guild.text_channels
+            if await bot.is_xp_channel(guild.id, ch)
+            and ch.permissions_for(guild.me).view_channel
+            and ch.permissions_for(guild.me).read_message_history
+        ]
+
     if not channels:
         await interaction.followup.send("No readable XP channels found.", ephemeral=True)
         return
 
+    print(f"[WRAPPED_BUILD] Starting scan of {len(channels)} channel(s) after {cutoff.isoformat()}")
+
     user_data: dict[int, dict[str, Any]] = {}
     total_msgs = 0
+    scanned_channels = 0
+    skipped_channels: list[str] = []
 
-    for ch in channels:
+    for idx, ch in enumerate(channels, start=1):
+        ch_msgs = 0
         try:
-            async for msg in ch.history(after=start_2026, oldest_first=True, limit=None):
+            async for msg in ch.history(after=cutoff, oldest_first=True, limit=None):
                 if msg.author.bot:
                     continue
+                ch_msgs += 1
                 total_msgs += 1
                 uid = msg.author.id
                 d = user_data.setdefault(
@@ -1649,23 +1674,19 @@ async def wrapped_build_cmd(interaction: discord.Interaction) -> None:
                 if has_image_media(msg):
                     d["images"] += 1
 
-                # Custom emojis
                 for em in CUSTOM_EMOJI_RE.findall(msg.content):
                     d["emojis"][f":{em}:"] += 1
 
-                # Words (excluding filler words)
                 words = extract_unique_words(msg.content)
                 for w in words:
                     if len(w) >= 3 and w not in STOP_WORDS:
                         d["words"][w] += 1
 
-                # Reply partner
                 if msg.reference and isinstance(msg.reference.resolved, discord.Message):
                     ref_author = msg.reference.resolved.author
                     if not ref_author.bot and ref_author.id != uid:
                         d["replies"][ref_author.id] += 1
 
-                # Quick keyboard-smash check
                 score, reasons = analyze_message_for_exploit(
                     content=msg.content,
                     words=words,
@@ -1676,7 +1697,16 @@ async def wrapped_build_cmd(interaction: discord.Interaction) -> None:
                 )
                 if score >= 3 and any("Gibberish" in r for r in reasons):
                     d["smashes"] += 1
+
+            scanned_channels += 1
+            print(f"[WRAPPED_BUILD] ({idx}/{len(channels)}) #{ch.name}: {ch_msgs:,} messages")
         except discord.Forbidden:
+            skipped_channels.append(f"#{ch.name} (Forbidden)")
+            print(f"[WRAPPED_BUILD] ({idx}/{len(channels)}) SKIP #{ch.name}: Forbidden")
+            continue
+        except Exception as exc:
+            skipped_channels.append(f"#{ch.name} ({type(exc).__name__})")
+            print(f"[WRAPPED_BUILD] ({idx}/{len(channels)}) ERR #{ch.name}: {exc}")
             continue
 
     rows = []
@@ -1710,12 +1740,18 @@ async def wrapped_build_cmd(interaction: discord.Interaction) -> None:
         )
 
     await bot.db.save_wrapped_2026(guild.id, rows)
-    await interaction.followup.send(
-        f"✅ Built **2026 Wrapped** from **{total_msgs:,}** messages across "
-        f"**{len(channels)}** channels for **{len(rows)}** members. Everyone can now run `/wrapped`!",
-        ephemeral=True,
-    )
+    print(f"[WRAPPED_BUILD] Done: {total_msgs:,} msgs, {len(rows)} members cached.")
 
+    skip_note = f"\nSkipped: {', '.join(skipped_channels)}" if skipped_channels else ""
+    try:
+        await interaction.followup.send(
+            f"✅ Built **2026 Wrapped** from **{total_msgs:,}** messages across "
+            f"**{scanned_channels}/{len(channels)}** channels for **{len(rows)}** members.{skip_note}",
+            ephemeral=True,
+        )
+    except discord.HTTPException:
+        # Interaction token may have expired on very long scans; DB cache is still saved.
+        pass
 
 @bot.tree.command(name="wrapped", description="View your Twon Server 2026 Wrapped card")
 @app_commands.describe(member="Leave blank to view your own 2026 Wrapped")
